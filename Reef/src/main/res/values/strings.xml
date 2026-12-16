@@ -153,6 +153,11 @@
     <string name="prominent_focus_notification_description">Show the focus timer prominently. Android still requires a basic notification while focus mode is running.</string>
     <string name="focus_ends_at">Focus will end at %1$s</string>
     <string name="general_section">General</string>
+    <string name="app_timers_section">App Timers</string>
+    <string name="blocked_app_hint">Blocked-app hint</string>
+    <string name="blocked_app_hint_notification">Notification</string>
+    <string name="blocked_app_hint_modal">Modal</string>
+    <string name="close">Close</string>
 
     <string name="disabled">Disabled</string>
     <string name="enabled">Enabled</string>

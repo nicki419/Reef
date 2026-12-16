@@ -24,6 +24,7 @@ import dev.pranav.reef.MindfulLaunchActivity
 import dev.pranav.reef.R
 import dev.pranav.reef.services.routines.RoutineSessionManager
 import dev.pranav.reef.util.BLOCKER_CHANNEL_ID
+import dev.pranav.reef.util.BlockedAppHintSettings
 import dev.pranav.reef.util.FocusStats
 import dev.pranav.reef.util.MindfulLaunchManager
 import dev.pranav.reef.util.MindfulLaunchTargetEvaluator
@@ -34,6 +35,7 @@ import dev.pranav.reef.util.NotificationHelper.syncRoutineNotification
 import dev.pranav.reef.util.WebsiteBlocklist
 import dev.pranav.reef.util.WebsiteLimits
 import dev.pranav.reef.util.Whitelist
+import dev.pranav.reef.util.deliverBlockedHint
 import dev.pranav.reef.util.isPrefsInitialized
 import dev.pranav.reef.util.prefs
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,6 +49,7 @@ class BlockerService : AccessibilityService() {
     private val handler = Handler(Looper.getMainLooper())
     private var keyguardManager: KeyguardManager? = null
     private val notificationManager by lazy { NotificationManagerCompat.from(this) }
+    private val blockedAppHintModal = BlockedAppHintModal(this)
     private var screenReceiverRegistered = false
     private var lastCheckedTargetPackage: String? = null
     private var lastAppCheckAtMs = 0L
@@ -67,6 +70,7 @@ class BlockerService : AccessibilityService() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
+                    blockedAppHintModal.dismiss()
                     WebsiteUsageTracker.stopTracking()
                 }
 
@@ -97,7 +101,7 @@ class BlockerService : AccessibilityService() {
                         WebsiteUsageTracker.stopTracking()
                         activeBrowserConfig?.let { config ->
                             performRedirect(config)
-                            showBlockedNotification(
+                            showBlockedHint(
                                 currentDomain,
                                 UsageTracker.BlockReason.DAILY_LIMIT,
                                 isWebsite = true
@@ -201,6 +205,9 @@ class BlockerService : AccessibilityService() {
         val eventClassName = event.className?.toString()
         val isWindowStateChanged = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
 
+        // The overlay is not a Reef activity. Keep tracking real Reef windows, including Mindful Launch.
+        if (pkg == packageName && blockedAppHintModal.isOverlayEvent(eventClassName, event.windowId)) return
+
         // Gemini runs inside the Google app, so its events carry the Google app's package.
         // Remap and track Gemini activity and package
         if (isWindowStateChanged) {
@@ -213,6 +220,9 @@ class BlockerService : AccessibilityService() {
             // Resolve target package (e.g. Gemini vs Google Search)
             val nextTargetPackage =
                 MindfulLaunchTargetEvaluator.getTargetPackage(pkg, nextClassName)
+            // Home may report the launcher while the dialog is still open. Keep that real
+            // transition, but don't let a queued window event from the blocked app undo it.
+            if (blockedAppHintModal.isStaleTargetEvent(nextTargetPackage, event.eventTime)) return
 
             // Store new package and target on either change.
             // enforcedForegroundPackage is cleared on both changes, so going from Google Search to Gemini triggers the reset for enforcedForegroundPackage. This lets handleAppBlockCheck run on that app switch.
@@ -259,7 +269,7 @@ class BlockerService : AccessibilityService() {
                         if (WebsiteBlocklist.isBlocked(domain)) {
                             WebsiteUsageTracker.stopTracking()
                             performRedirect(config)
-                            showBlockedNotification(
+                            showBlockedHint(
                                 domain,
                                 UsageTracker.BlockReason.DAILY_LIMIT,
                                 isWebsite = true
@@ -274,7 +284,7 @@ class BlockerService : AccessibilityService() {
                             if (usage >= limit) {
                                 WebsiteUsageTracker.stopTracking()
                                 performRedirect(config)
-                                showBlockedNotification(
+                                showBlockedHint(
                                     domain,
                                     UsageTracker.BlockReason.DAILY_LIMIT,
                                     isWebsite = true
@@ -307,7 +317,9 @@ class BlockerService : AccessibilityService() {
         }
         val targetPkg = MindfulLaunchTargetEvaluator.getTargetPackage(pkg, effectiveClassName)
 
-        if (shouldCheckApp && shouldHandleAppCheck(targetPkg, isWindowStateChanged)) {
+        if (shouldCheckApp && !blockedAppHintModal.isStaleTargetEvent(targetPkg, event.eventTime) &&
+            shouldHandleAppCheck(targetPkg, isWindowStateChanged)
+        ) {
             handleAppBlockCheck(pkg, effectiveClassName)
         }
     }
@@ -526,17 +538,32 @@ class BlockerService : AccessibilityService() {
         if (blockReason != UsageTracker.BlockReason.NONE) {
             enforcedForegroundPackage = targetPkg
             performGlobalAction(GLOBAL_ACTION_HOME)
-            showBlockedNotification(targetPkg, blockReason)
+            showBlockedHint(targetPkg, blockReason)
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun showBlockedNotification(
+    private data class BlockedHintText(val title: String, val message: String)
+
+    private fun showBlockedHint(
         pkgOrUrl: String,
         reason: UsageTracker.BlockReason,
         isWebsite: Boolean = false
     ) {
-        if (!notificationManager.areNotificationsEnabled()) return
+        val text by lazy(LazyThreadSafetyMode.NONE) { formatBlockedHint(pkgOrUrl, reason, isWebsite) }
+        deliverBlockedHint(
+            isWebsite = isWebsite,
+            selectedAppHint = BlockedAppHintSettings::read,
+            showModal = { blockedAppHintModal.show(pkgOrUrl, text.title, text.message) },
+            notificationsEnabled = { notificationManager.areNotificationsEnabled() },
+            showNotification = { showBlockedNotification(pkgOrUrl, text) }
+        )
+    }
+
+    private fun formatBlockedHint(
+        pkgOrUrl: String,
+        reason: UsageTracker.BlockReason,
+        isWebsite: Boolean
+    ): BlockedHintText {
         val appName = try {
             packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkgOrUrl, 0))
         } catch (_: PackageManager.NameNotFoundException) {
@@ -556,11 +583,15 @@ class BlockerService : AccessibilityService() {
 
         val titleText =
             if (isWebsite) getString(R.string.website_blocked) else getString(R.string.app_blocked)
+        return BlockedHintText(titleText, contentText)
+    }
 
+    @SuppressLint("MissingPermission")
+    private fun showBlockedNotification(pkgOrUrl: String, text: BlockedHintText) {
         val notification = NotificationCompat.Builder(this, BLOCKER_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle(titleText)
-            .setContentText(contentText)
+            .setContentTitle(text.title)
+            .setContentText(text.message)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setGroup(BLOCKER_GROUP_KEY)
             .setOnlyAlertOnce(true)
@@ -622,6 +653,7 @@ class BlockerService : AccessibilityService() {
     private fun cleanupConnection() {
         instanceRef = null
         _connectionState.value = false
+        blockedAppHintModal.reset()
         if (screenReceiverRegistered) {
             try {
                 unregisterReceiver(screenReceiver)
