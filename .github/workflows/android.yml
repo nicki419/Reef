@@ -28,6 +28,9 @@ jobs:
       - name: Build with gradle
         run: ./gradlew clean assemble
 
+      - name: Verify debug Kotlin and unit tests
+        run: ./gradlew :Reef:compileDebugKotlin :Reef:testDebugUnitTest
+
       - name: Upload debug apks
         uses: actions/upload-artifact@v7
         with:

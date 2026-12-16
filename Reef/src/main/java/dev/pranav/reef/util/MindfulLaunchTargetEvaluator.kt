@@ -1,10 +1,18 @@
 package dev.pranav.reef.util
 
+import dev.pranav.reef.accessibility.AppTimerBlockReason
+
 /** Maps Google-app events to Gemini ([BARD_PACKAGE]) by Activity class, and debounces repeated app checks. */
 object MindfulLaunchTargetEvaluator {
     const val BARD_PACKAGE = "com.google.android.apps.bard"
     const val GOOGLE_APP_PACKAGE = "com.google.android.googlequicksearchbox"
     const val SYSTEM_UI_PACKAGE = "com.android.systemui"
+
+    sealed interface ForegroundAppAction {
+        data object None : ForegroundAppAction
+        data object MindfulPrompt : ForegroundAppAction
+        data class TimerBlock(val reason: AppTimerBlockReason) : ForegroundAppAction
+    }
 
     sealed interface PostUnlockAction {
         data object None : PostUnlockAction
@@ -12,6 +20,10 @@ object MindfulLaunchTargetEvaluator {
             val packageName: String,
             val className: String?,
             val targetPackage: String
+        ) : PostUnlockAction
+        data class ForegroundTimerBlock(
+            val targetPackage: String,
+            val reason: AppTimerBlockReason
         ) : PostUnlockAction
         data object PhoneUnlockPrompt : PostUnlockAction
     }
@@ -98,9 +110,20 @@ object MindfulLaunchTargetEvaluator {
         return !(isWindowStateChanged && !lastCheckedWasWindowState)
     }
 
+    fun resolveForegroundAppAction(
+        checkTimer: () -> AppTimerBlockReason,
+        shouldPrompt: () -> Boolean
+    ): ForegroundAppAction {
+        val reason = checkTimer()
+        return when {
+            reason != AppTimerBlockReason.NONE -> ForegroundAppAction.TimerBlock(reason)
+            shouldPrompt() -> ForegroundAppAction.MindfulPrompt
+            else -> ForegroundAppAction.None
+        }
+    }
+
     /**
-     * Decides what Mindful Launch action to take after unlocking the phone:
-     * prioritizes an expired foreground Mindful app, otherwise falls back to the Phone Unlock prompt.
+     * On an enabled post-unlock check, enforce the foreground timer before any Mindful Launch prompt.
      */
     fun resolvePostUnlockAction(
         isMindfulLaunchEnabled: Boolean,
@@ -112,7 +135,8 @@ object MindfulLaunchTargetEvaluator {
         ownPackageName: String,
         isMindfulApp: (String) -> Boolean,
         isAppUnlocked: (String) -> Boolean,
-        isPhoneUnlockCooldownActive: Boolean
+        isPhoneUnlockCooldownActive: Boolean,
+        checkForegroundTimer: (String) -> AppTimerBlockReason = { AppTimerBlockReason.NONE }
     ): PostUnlockAction {
         if (!isMindfulLaunchEnabled || !isPhoneUnlockEnabled || isPromptAlreadyActive) {
             return PostUnlockAction.None
@@ -130,13 +154,17 @@ object MindfulLaunchTargetEvaluator {
                 null
             }
             val targetPackage = getTargetPackage(candidatePackage, candidateClassName)
-            // Check an expired foreground Mindful app first so it gets its own prompt and limit instead of the generic Phone Unlock prompt/limit.
-            if (isMindfulApp(targetPackage) && !isAppUnlocked(targetPackage)) {
-                return PostUnlockAction.ForegroundAppCheck(
-                    packageName = candidatePackage,
-                    className = candidateClassName,
-                    targetPackage = targetPackage
-                )
+            when (val action = resolveForegroundAppAction(
+                checkTimer = { checkForegroundTimer(targetPackage) },
+                shouldPrompt = { isMindfulApp(targetPackage) && !isAppUnlocked(targetPackage) }
+            )) {
+                is ForegroundAppAction.TimerBlock -> {
+                    return PostUnlockAction.ForegroundTimerBlock(targetPackage, action.reason)
+                }
+                ForegroundAppAction.MindfulPrompt -> {
+                    return PostUnlockAction.ForegroundAppCheck(candidatePackage, candidateClassName, targetPackage)
+                }
+                ForegroundAppAction.None -> Unit
             }
         }
 

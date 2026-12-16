@@ -6,13 +6,14 @@ import android.os.Process
 import androidx.core.content.edit
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.concurrent.ConcurrentHashMap
 
 private const val PREF_LIMITS = "app_limits"
 
 object AppLimits {
 
     private lateinit var prefs: SharedPreferences
-    private val limits = mutableMapOf<String, Long>()
+    private val limits = ConcurrentHashMap<String, Long>()
 
     private val reminderSent = mutableMapOf<String, Long>()
 
@@ -29,6 +30,7 @@ object AppLimits {
     }
 
     fun getLimit(pkg: String): Long = limits[pkg] ?: 0L
+    internal fun getLimitOrNull(pkg: String): Long? = limits[pkg]
 
     fun hasLimit(pkg: String): Boolean = limits.containsKey(pkg)
 
