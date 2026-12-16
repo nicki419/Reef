@@ -74,15 +74,23 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.createBitmap
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import dev.pranav.reef.accessibility.BlockerService
+import dev.pranav.reef.accessibility.UsageTracker
 import dev.pranav.reef.ui.ReefTheme
 import dev.pranav.reef.util.MindfulLaunchManager
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import kotlin.time.Duration.Companion.milliseconds
 
 @SuppressLint("CustomSplashScreen")
@@ -152,6 +160,24 @@ fun MindfulLaunchScreen(
     val context = LocalContext.current
     val packageManager = context.packageManager
     val isPhoneUnlock = targetPackage == MindfulLaunchManager.PHONE_UNLOCK_PACKAGE
+
+    var remainingAllowanceMs by remember(targetPackage) { mutableStateOf<Long?>(null) }
+    if (!isPhoneUnlock) {
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        LaunchedEffect(targetPackage, lifecycle, context) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                withContext(Dispatchers.IO) {
+                    while (isActive) {
+                        remainingAllowanceMs = UsageTracker.getRemainingAllowanceMs(
+                            context.applicationContext,
+                            targetPackage
+                        )
+                        delay(5_000L)
+                    }
+                }
+            }
+        }
+    }
 
     val appInfo = remember(targetPackage, isPhoneUnlock) {
         if (isPhoneUnlock) {
@@ -331,6 +357,17 @@ fun MindfulLaunchScreen(
                 } else {
                     Text(
                         text = "Launches today: $launches",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                remainingAllowanceMs?.let { remainingMs ->
+                    Text(
+                        text = if (remainingMs in 1L until 60_000L) {
+                            stringResource(R.string.mindful_launch_timer_remaining_under_minute)
+                        } else {
+                            stringResource(R.string.mindful_launch_timer_remaining, remainingMs / 60_000L)
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

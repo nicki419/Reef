@@ -99,7 +99,7 @@ class BlockerService : AccessibilityService() {
                             performRedirect(config)
                             showBlockedNotification(
                                 currentDomain,
-                                UsageTracker.BlockReason.DAILY_LIMIT,
+                                AppTimerBlockReason.DAILY_LIMIT,
                                 isWebsite = true
                             )
                         }
@@ -261,7 +261,7 @@ class BlockerService : AccessibilityService() {
                             performRedirect(config)
                             showBlockedNotification(
                                 domain,
-                                UsageTracker.BlockReason.DAILY_LIMIT,
+                                AppTimerBlockReason.DAILY_LIMIT,
                                 isWebsite = true
                             )
                             return
@@ -276,7 +276,7 @@ class BlockerService : AccessibilityService() {
                                 performRedirect(config)
                                 showBlockedNotification(
                                     domain,
-                                    UsageTracker.BlockReason.DAILY_LIMIT,
+                                    AppTimerBlockReason.DAILY_LIMIT,
                                     isWebsite = true
                                 )
                                 return
@@ -458,7 +458,7 @@ class BlockerService : AccessibilityService() {
         }
     }
 
-    /** On unlock, prompt for an expired foreground Mindful app, or show the Phone Unlock prompt. */
+    /** On unlock, check the foreground timer before showing a Mindful Launch prompt. */
     private fun handlePostUnlockForegroundAppCheck() {
         val action = MindfulLaunchTargetEvaluator.resolvePostUnlockAction(
             isMindfulLaunchEnabled = MindfulLaunchManager.isEnabled(),
@@ -472,7 +472,12 @@ class BlockerService : AccessibilityService() {
             isAppUnlocked = MindfulLaunchManager::isCurrentlyUnlocked,
             isPhoneUnlockCooldownActive = MindfulLaunchManager.isCurrentlyUnlocked(
                 MindfulLaunchManager.PHONE_UNLOCK_PACKAGE
-            )
+            ),
+            checkForegroundTimer = { targetPkg ->
+                // Focus mode owns the foreground app decision while it is active.
+                if (prefs.getBoolean("focus_mode", false)) AppTimerBlockReason.NONE
+                else UsageTracker.checkBlockReason(this, targetPkg)
+            }
         )
 
         when (action) {
@@ -480,8 +485,12 @@ class BlockerService : AccessibilityService() {
             is MindfulLaunchTargetEvaluator.PostUnlockAction.ForegroundAppCheck -> {
                 // Treat unlock as a window-state transition so it bypasses content-event debouncing.
                 if (shouldHandleAppCheck(action.targetPackage, isWindowStateChanged = true)) {
-                    handleAppBlockCheck(action.packageName, action.className)
+                    handleAppBlockCheck(action.packageName, action.className, timerAlreadyChecked = true)
                 }
+            }
+
+            is MindfulLaunchTargetEvaluator.PostUnlockAction.ForegroundTimerBlock -> {
+                enforceForegroundTimerBlock(action.targetPackage, action.reason)
             }
 
             MindfulLaunchTargetEvaluator.PostUnlockAction.PhoneUnlockPrompt -> {
@@ -494,10 +503,14 @@ class BlockerService : AccessibilityService() {
         }
     }
 
-    private fun handleAppBlockCheck(pkg: String, className: String? = null) {
+    private fun handleAppBlockCheck(
+        pkg: String,
+        className: String? = null,
+        timerAlreadyChecked: Boolean = false
+    ) {
         // Compare the target instead of the package so blocking Gemini doesn't suppress Google Search.
         val targetPkg = MindfulLaunchTargetEvaluator.getTargetPackage(pkg, className)
-        // Already blocked/prompted this target     since it came to the foreground; ignore     repeat events.
+        // Already blocked/prompted this target since it came to the foreground.
         if (enforcedForegroundPackage == targetPkg) return
 
         if (prefs.getBoolean("focus_mode", false)) {
@@ -510,30 +523,42 @@ class BlockerService : AccessibilityService() {
             return
         }
 
-        if (MindfulLaunchManager.isEnabled() && MindfulLaunchManager.isMindfulApp(targetPkg)) {
-            if (!MindfulLaunchManager.isCurrentlyUnlocked(targetPkg)) {
+        when (val action = MindfulLaunchTargetEvaluator.resolveForegroundAppAction(
+            checkTimer = {
+                if (timerAlreadyChecked) AppTimerBlockReason.NONE
+                else UsageTracker.checkBlockReason(this, targetPkg)
+            },
+            shouldPrompt = {
+                MindfulLaunchManager.isEnabled() && MindfulLaunchManager.isMindfulApp(targetPkg) &&
+                    !MindfulLaunchManager.isCurrentlyUnlocked(targetPkg)
+            }
+        )) {
+            MindfulLaunchTargetEvaluator.ForegroundAppAction.None -> Unit
+            MindfulLaunchTargetEvaluator.ForegroundAppAction.MindfulPrompt -> {
                 enforcedForegroundPackage = targetPkg
                 val intent = Intent(this, MindfulLaunchActivity::class.java).apply {
                     putExtra("target_package", targetPkg)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
                 }
                 startActivity(intent)
-                return
+            }
+            is MindfulLaunchTargetEvaluator.ForegroundAppAction.TimerBlock -> {
+                enforceForegroundTimerBlock(targetPkg, action.reason)
             }
         }
+    }
 
-        val blockReason = UsageTracker.checkBlockReason(this, targetPkg)
-        if (blockReason != UsageTracker.BlockReason.NONE) {
-            enforcedForegroundPackage = targetPkg
-            performGlobalAction(GLOBAL_ACTION_HOME)
-            showBlockedNotification(targetPkg, blockReason)
-        }
+    private fun enforceForegroundTimerBlock(targetPkg: String, reason: AppTimerBlockReason) {
+        if (enforcedForegroundPackage == targetPkg) return
+        enforcedForegroundPackage = targetPkg
+        performGlobalAction(GLOBAL_ACTION_HOME)
+        showBlockedNotification(targetPkg, reason)
     }
 
     @SuppressLint("MissingPermission")
     private fun showBlockedNotification(
         pkgOrUrl: String,
-        reason: UsageTracker.BlockReason,
+        reason: AppTimerBlockReason,
         isWebsite: Boolean = false
     ) {
         if (!notificationManager.areNotificationsEnabled()) return
@@ -543,7 +568,7 @@ class BlockerService : AccessibilityService() {
             pkgOrUrl
         }
         val contentText = when (reason) {
-            UsageTracker.BlockReason.ROUTINE_LIMIT -> if (isWebsite) getString(R.string.website_blocked_by_routine) else getString(
+            AppTimerBlockReason.ROUTINE_LIMIT -> if (isWebsite) getString(R.string.website_blocked_by_routine) else getString(
                 R.string.blocked_by_routine,
                 appName
             )
